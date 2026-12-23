@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.db
+*.log
+.env
+.env.local
+*.tsbuildinfo
+coverage/
+.vercel
+.netlify
+*.swp
+*.swo
+.DS_Store
