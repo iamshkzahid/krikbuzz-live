@@ -69,13 +69,65 @@ export function simulateNextBall(matchId: string = 'demo') {
     const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(mid) as any;
     if (!match || match.status !== 'live') return null;
 
-    // Allocate next sequence number inside the transaction
-    const maxSeqRow = db.prepare('SELECT MAX(seq) as maxSeq FROM balls WHERE match_id = ?').get(mid) as any;
-    const nextSeq = (maxSeqRow?.maxSeq || 0) + 1;
-
+    const MAX_LEGAL_BALLS = 120;
     const LEGAL_BALLS_PER_OVER = 6;
     const currentLegalBalls = match.legal_balls || 0;
     const innings = match.current_innings || 1;
+
+    // An innings is complete when the legal-ball limit is reached OR all wickets have fallen.
+    const inningsOverByOvers = currentLegalBalls >= MAX_LEGAL_BALLS;
+    const inningsOverByWickets = (match.current_wickets || 0) >= 10;
+
+    if (inningsOverByOvers || inningsOverByWickets) {
+      if (innings === 1) {
+        // End first innings: preserve its score as the chase target, start second innings.
+        const firstInningsRuns = match.current_runs || 0;
+        db.prepare(`
+          UPDATE matches
+          SET current_innings = 2,
+              current_runs = 0,
+              current_wickets = 0,
+              current_overs = 0.0,
+              legal_balls = 0,
+              run_rate = 0.0,
+              target = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(firstInningsRuns, mid);
+        // Signal an innings boundary; no ball delivered this tick.
+        return { type: 'innings_break', matchId: mid, innings: 2, target: firstInningsRuns };
+      }
+
+      // Second innings complete: determine and record the match result.
+      const target = match.target || 0;
+      const currentRuns = match.current_runs || 0;
+      const wickets = match.current_wickets || 0;
+      let winner: string | null = null;
+      let matchResult: string;
+
+      if (target > 0 && currentRuns >= target) {
+        winner = match.batting_team;
+        matchResult = `${match.batting_team} won by ${10 - wickets} wickets`;
+      } else if (target > 0 && currentRuns < target) {
+        winner = match.bowling_team;
+        matchResult = `${match.bowling_team} won by ${target - currentRuns} runs`;
+      } else if (target === 0 && currentRuns === 0) {
+        matchResult = 'No result';
+      } else {
+        matchResult = 'No result';
+      }
+
+      db.prepare(`
+        UPDATE matches
+        SET status = 'completed', winner = ?, match_result = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(winner, matchResult, mid);
+      return null;
+    }
+
+    // Allocate next sequence number inside the transaction
+    const maxSeqRow = db.prepare('SELECT MAX(seq) as maxSeq FROM balls WHERE match_id = ?').get(mid) as any;
+    const nextSeq = (maxSeqRow?.maxSeq || 0) + 1;
 
     const completedOvers = Math.floor(currentLegalBalls / LEGAL_BALLS_PER_OVER);
     const overNum = completedOvers + 1;
@@ -138,8 +190,9 @@ export function simulateNextBall(matchId: string = 'demo') {
 
     const totalRuns = runsOffBat + extras;
 
-    // Only legal deliveries advance the legal-ball counter
-    const isLegal = extraType === null;
+    // Only legal deliveries advance the legal-ball counter.
+    // Wide and no-ball do NOT advance the count; byes and leg-byes DO count as legal deliveries.
+    const isLegal = extraType === null || extraType === 'bye';
     const newLegalBalls = isLegal ? currentLegalBalls + 1 : currentLegalBalls;
     const newOversDisplay = isLegal
       ? parseFloat((Math.floor(newLegalBalls / 6) + (newLegalBalls % 6) / 10).toFixed(1))
@@ -151,7 +204,7 @@ export function simulateNextBall(matchId: string = 'demo') {
 
     let newStatus = match.status;
     if (newWickets >= 10) {
-      newStatus = 'completed';
+      newStatus = 'completed'; // will trigger innings/match end on next tick
     }
 
     db.prepare(`
@@ -203,12 +256,22 @@ export function simulateNextBall(matchId: string = 'demo') {
   return ball;
 }
 
+let simulatorInterval: NodeJS.Timeout | null = null;
+
 export function startSimulator() {
-  setInterval(() => {
+  if (simulatorInterval) return;
+  simulatorInterval = setInterval(() => {
     try {
       simulateNextBall('demo');
     } catch (e) {
       console.error('Simulator error:', e);
     }
   }, 3000);
+}
+
+export function stopSimulator() {
+  if (simulatorInterval) {
+    clearInterval(simulatorInterval);
+    simulatorInterval = null;
+  }
 }

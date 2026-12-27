@@ -38,6 +38,8 @@ db.exec(`
     run_rate REAL DEFAULT 0.0,
     batting_team TEXT NOT NULL,
     bowling_team TEXT NOT NULL,
+    winner TEXT,
+    match_result TEXT,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
@@ -91,6 +93,20 @@ try {
   db.prepare("SELECT current_innings FROM matches LIMIT 1").get();
 } catch {
   db.exec("ALTER TABLE matches ADD COLUMN current_innings INTEGER DEFAULT 1");
+}
+
+// Ensure winner exists for older DBs (migration-safe)
+try {
+  db.prepare("SELECT winner FROM matches LIMIT 1").get();
+} catch {
+  db.exec("ALTER TABLE matches ADD COLUMN winner TEXT");
+}
+
+// Ensure match_result exists for older DBs (migration-safe)
+try {
+  db.prepare("SELECT match_result FROM matches LIMIT 1").get();
+} catch {
+  db.exec("ALTER TABLE matches ADD COLUMN match_result TEXT");
 }
 
 /**

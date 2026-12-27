@@ -9,8 +9,11 @@ export default function App() {
   const [match, setMatch] = useState<any>(null);
   const [balls, setBalls] = useState<any[]>([]);
   const [activeTab, setActiveTab] = useState<'feed' | 'predictions' | 'chat' | 'ask' | 'momentum'>('feed');
-  const [isConnected, setIsConnected] = useState(false);
-  const [lastSeq, setLastSeq] = useState(0);
+  const [connectionState, setConnectionState] = useState<'connecting' | 'live' | 'reconnecting' | 'recovering' | 'unavailable'>('connecting');
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const intentionalCloseRef = useRef(false);
+  const lastSeqRef = useRef(0);
 
   // Auth state
   const [token, setToken] = useState<string | null>(localStorage.getItem('k_token'));
@@ -59,7 +62,7 @@ export default function App() {
           setBalls(data.balls);
           if (data.balls.length > 0) {
             const maxS = Math.max(...data.balls.map((b: any) => b.seq));
-            setLastSeq(maxS);
+            lastSeqRef.current = maxS;
           }
         }
       });
@@ -68,50 +71,66 @@ export default function App() {
     fetchChat();
   }, [matchId]);
 
-  // WebSocket connection with replay handoff
+  // WebSocket connection manager with replay-aware reconnection.
   useEffect(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws?matchId=${matchId}&since=${lastSeq}`;
-    
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
+    intentionalCloseRef.current = false;
+    reconnectAttemptRef.current = 0;
 
-    ws.onopen = () => {
-      setIsConnected(true);
-    };
+    const connect = () => {
+      if (intentionalCloseRef.current) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const cursor = lastSeqRef.current;
+      setConnectionState(reconnectAttemptRef.current === 0 ? 'connecting' : 'recovering');
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws?matchId=${matchId}&since=${cursor}`);
+      wsRef.current = ws;
 
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        if (data.type === 'ball') {
-          setBalls(prev => {
-            if (prev.some(b => b.seq === data.seq)) return prev;
-            const updated = [...prev, data];
-            setLastSeq(data.seq);
-            return updated;
-          });
+      ws.onopen = () => {
+        reconnectAttemptRef.current = 0;
+        setConnectionState('live');
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type !== 'ball') return;
+          const expected = lastSeqRef.current + 1;
+          if (data.seq > expected) {
+            setConnectionState('recovering');
+            ws.close();
+            return;
+          }
+          if (data.seq <= lastSeqRef.current) return;
+
+          lastSeqRef.current = data.seq;
+          setBalls(prev => [...prev, data]);
           setMatch((prev: any) => prev ? {
             ...prev,
-            current_runs: data.score.runs,
-            current_wickets: data.score.wickets,
-            current_overs: data.score.overs,
-            run_rate: data.score.runRate
+            current_runs: data.score?.runs ?? prev.current_runs,
+            current_wickets: data.score?.wickets ?? prev.current_wickets,
+            current_overs: data.score?.overs ?? prev.current_overs,
+            run_rate: data.score?.runRate ?? prev.run_rate
           } : prev);
+        } catch (e) {
+          console.error('WS parse error:', e);
         }
-      } catch (e) {
-        console.error('WS parse error:', e);
-      }
+      };
+
+      ws.onclose = () => {
+        if (intentionalCloseRef.current) return;
+        wsRef.current = null;
+        const attempt = reconnectAttemptRef.current++;
+        const delay = Math.min(30000, 1000 * (2 ** Math.min(attempt, 5))) + Math.floor(Math.random() * 500);
+        setConnectionState(attempt >= 5 ? 'unavailable' : 'reconnecting');
+        reconnectTimerRef.current = setTimeout(connect, delay);
+      };
     };
 
-    ws.onclose = () => {
-      setIsConnected(false);
-      setTimeout(() => {
-        // Reconnect attempt
-      }, 3000);
-    };
-
+    connect();
     return () => {
-      ws.close();
+      intentionalCloseRef.current = true;
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      wsRef.current?.close();
+      wsRef.current = null;
     };
   }, [matchId]);
 
@@ -180,6 +199,17 @@ export default function App() {
     localStorage.removeItem('k_user');
   };
 
+  /** Determine the visual indicator for a recent delivery. Never shows undefined. */
+  const ballIndicator = (b: any) => {
+    if (b.isWicket) return { label: 'W', className: 'bg-rose-600 text-white', title: 'Wicket' };
+    if (b.extra_type === 'wide') return { label: 'WD', className: 'bg-amber-500 text-black', title: 'Wide' };
+    if (b.extra_type === 'no-ball') return { label: 'NB', className: 'bg-orange-500 text-black', title: 'No ball' };
+    if (b.runs === 4) return { label: '4', className: 'bg-cyan-500 text-black', title: 'Four' };
+    if (b.runs === 6) return { label: '6', className: 'bg-yellow-400 text-black', title: 'Six' };
+    if (b.runs === 0) return { label: '·', className: 'bg-gray-800 text-gray-300', title: 'Dot ball' };
+    return { label: String(b.runs ?? 0), className: 'bg-emerald-500 text-white', title: `${b.runs ?? 0} runs` };
+  };
+
   const submitPrediction = async () => {
     if (!token) {
       setAuthMode('login');
@@ -235,9 +265,11 @@ export default function App() {
     setAskLoading(true);
     setAiAnswer('');
     try {
+      const headers: any = { 'Content-Type': 'application/json' };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
       const res = await fetch(`/api/matches/${matchId}/ask`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ question })
       });
       const data = await res.json();
@@ -260,59 +292,63 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#0B132B] text-white flex flex-col">
       {/* Top Navbar */}
-      <header className="bg-[#1C2541] border-b border-[#3A506B] px-6 py-4 flex items-center justify-between shadow-md">
-        <div className="flex items-center space-x-3">
-          <div className="bg-gradient-to-tr from-cyan-500 to-teal-400 p-2 rounded-xl text-black font-bold shadow-lg">
-            <Trophy className="w-6 h-6" />
+      <header className="bg-[#1C2541] border-b border-[#3A506B] px-4 py-3.5 flex items-center justify-between shadow-md">
+        <div className="flex items-center space-x-3 flex-shrink-0">
+          <div className="bg-gradient-to-tr from-cyan-500 to-teal-400 p-2 rounded-xl text-black font-bold shadow-lg shrink-0">
+            <Trophy className="w-5 h-5" />
           </div>
-          <div>
-            <h1 className="text-xl font-bold tracking-tight bg-gradient-to-r from-cyan-400 to-teal-300 bg-clip-text text-transparent">
-              KRIKBUTZ LIVE
+          <div className="flex-shrink-0">
+            <h1 className="text-lg font-bold tracking-tight bg-gradient-to-r from-cyan-400 to-teal-300 bg-clip-text text-transparent">
+              KRIKBUZZ LIVE
             </h1>
-            <p className="text-xs text-gray-400">AccioJob AI Open · Real-Time Match Centre</p>
+            <p className="text-[10px] text-gray-400 hidden sm:block">
+              AccioJob AI Open · Real-Time Match Centre
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center space-x-4">
-          <div className="flex items-center space-x-2 bg-[#0B132B] px-3 py-1.5 rounded-full border border-gray-700 text-xs">
-            <span className={`w-2.5 h-2.5 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-500'}`} />
-            <span className="text-gray-300 font-medium">{isConnected ? 'LIVE WS' : 'RECONNECTING'}</span>
+        <div className="flex items-center space-x-2 flex-shrink-0">
+          <div className="flex items-center space-x-1.5 bg-[#0B132B] px-2.5 py-1 rounded-full border border-gray-700 text-[10px] shrink-0">
+            <span className={`w-2 h-2 rounded-full ${connectionState === 'live' ? 'bg-emerald-400 animate-pulse' : connectionState === 'unavailable' ? 'bg-rose-500' : 'bg-amber-400 animate-pulse'}`} />
+            <span className="text-gray-300 font-medium hidden sm:block">
+              {connectionState === 'live' ? 'LIVE WS' : connectionState === 'connecting' ? 'CONNECTING' : connectionState === 'recovering' ? 'RECOVERING' : connectionState === 'unavailable' ? 'UNAVAILABLE' : 'RECONNECTING'}
+            </span>
           </div>
 
           {user ? (
-            <div className="flex items-center space-x-3 bg-[#0B132B] px-3 py-1.5 rounded-lg border border-gray-700">
-              <span className="text-sm font-semibold text-cyan-300">{user.name}</span>
+            <div className="flex items-center space-x-2 bg-[#0B132B] px-2.5 py-1.5 rounded-lg border border-gray-700 shrink-0">
+              <span className="text-sm font-semibold text-cyan-300 truncate max-w-[120px]">{user.name}</span>
               {user.role === 'admin' && (
-                <span className="bg-amber-500/20 text-amber-300 text-[10px] px-2 py-0.5 rounded font-bold border border-amber-500/30">ADMIN</span>
+                <span className="bg-amber-500/20 text-amber-300 text-[9px] px-1.5 py-0.5 rounded font-bold border border-amber-500/30">ADMIN</span>
               )}
               {user.role === 'admin' && (
-                <button 
+                <button
                   onClick={triggerAdminSim}
-                  className="bg-cyan-500 hover:bg-cyan-400 text-black text-xs font-bold px-2.5 py-1 rounded transition ml-2 shadow"
+                  className="bg-cyan-500 hover:bg-cyan-400 text-black text-[10px] font-bold px-2 py-1 rounded transition ml-1 shadow shrink-0"
                   title="Simulate next ball (Admin)"
                 >
                   + Ball
                 </button>
               )}
-              <button onClick={handleLogout} className="text-gray-400 hover:text-white ml-2" title="Logout">
-                <LogOut className="w-4 h-4" />
+              <button onClick={handleLogout} className="text-gray-400 hover:text-white ml-1 shrink-0" title="Logout">
+                <LogOut className="w-3.5 h-3.5" />
               </button>
             </div>
           ) : (
-            <div className="flex space-x-2">
-              <button 
+            <div className="flex space-x-1 shrink-0">
+              <button
                 onClick={() => setAuthMode('login')}
-                className="flex items-center space-x-1.5 bg-[#3A506B] hover:bg-[#476585] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition"
+                className="flex items-center space-x-1 bg-[#3A506B] hover:bg-[#476585] px-2.5 py-1.5 rounded-lg text-[10px] font-semibold transition shrink-0"
               >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Login</span>
+                <LogIn className="w-3 h-3" />
+                <span className="hidden sm:inline">Login</span>
               </button>
-              <button 
+              <button
                 onClick={() => setAuthMode('signup')}
-                className="flex items-center space-x-1.5 bg-cyan-500 hover:bg-cyan-400 text-black px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow"
+                className="flex items-center space-x-1 bg-cyan-500 hover:bg-cyan-400 text-black px-2.5 py-1.5 rounded-lg text-[10px] font-bold transition shadow shrink-0"
               >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>Sign Up</span>
+                <UserPlus className="w-3 h-3" />
+                <span className="hidden sm:inline">Sign Up</span>
               </button>
             </div>
           )}
@@ -366,26 +402,27 @@ export default function App() {
               <div className="mt-4 pt-4 border-t border-gray-800 flex items-center justify-between">
                 <span className="text-xs text-gray-400 font-semibold uppercase">Recent Balls:</span>
                 <div className="flex space-x-2 overflow-x-auto py-1">
-                  {balls.slice(-6).map((b, i) => (
-                    <div 
-                      key={i} 
-                      className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs shadow ${
-                        b.isWicket ? 'bg-rose-600 text-white' : 
-                        b.runs === 4 ? 'bg-cyan-500 text-black' : 
-                        b.runs === 6 ? 'bg-amber-400 text-black' : 'bg-gray-800 text-gray-300'
-                      }`}
-                      title={b.commentary}
-                    >
-                      {b.isWicket ? 'W' : b.runs}
-                    </div>
-                  ))}
+                  {balls.slice(-6).map((b, i) => {
+                    const ind = ballIndicator(b);
+                    return (
+                      <div
+                        key={i}
+                        className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs shadow ${ind.className}`}
+                        title={ind.title}
+                      >
+                        {ind.label}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>
           )}
 
           {/* Navigation Tabs */}
-          <div className="flex space-x-2 border-b border-[#3A506B] pb-2 overflow-x-auto">
+          <div className="flex space-x-2 border-b border-[#3A506B] pb-2 overflow-x-auto scrollbar-hide sm:scrollbar-touch">
+            {/* Scroll affordance hint for mobile */}
+            <span className="text-[10px] text-gray-500 font-medium sm:hidden pointer-events-none mt-[-2px] mb-1 block">Scroll for more</span>
             <button 
               onClick={() => setActiveTab('feed')}
               className={`flex items-center space-x-2 px-4 py-2 rounded-lg font-semibold text-sm transition ${activeTab === 'feed' ? 'bg-cyan-500 text-black shadow' : 'bg-[#1C2541] text-gray-300 hover:bg-[#253356]'}`}
@@ -438,13 +475,17 @@ export default function App() {
               <div className="space-y-3 max-h-[500px] overflow-y-auto pr-2">
                 {balls.slice().reverse().map((b, idx) => (
                   <div key={idx} className="bg-[#0B132B] p-4 rounded-xl border border-gray-800 flex items-start space-x-4">
-                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${
-                      b.isWicket ? 'bg-rose-600 text-white' : 
-                      b.runs === 4 ? 'bg-cyan-500 text-black' : 
-                      b.runs === 6 ? 'bg-amber-400 text-black' : 'bg-gray-800 text-gray-300'
-                    }`}>
-                      {b.isWicket ? 'W' : `${b.runs}`}
-                    </div>
+                    {(() => {
+                      const ind = ballIndicator(b);
+                      return (
+                        <div
+                          className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${ind.className}`}
+                          title={ind.title}
+                        >
+                          {ind.label}
+                        </div>
+                      );
+                    })()}
                     <div className="flex-1">
                       <div className="flex justify-between items-center">
                         <span className="text-xs font-bold text-cyan-400">Over {b.over_num}.{b.ball_num} · {b.batsman} vs {b.bowler}</span>
@@ -633,28 +674,28 @@ export default function App() {
               </div>
 
               <div className="bg-[#0B132B] p-5 rounded-xl border border-gray-800 space-y-4">
-                <h3 className="text-sm font-bold text-gray-200">Win Probability Graph & Turning Points</h3>
+                <h3 className="text-sm font-bold text-gray-200">Delivery Momentum History</h3>
                 <div className="h-32 bg-[#131B2E] rounded-lg border border-gray-800 flex items-center justify-center relative overflow-hidden">
-                  {/* Simulated Sparkline Curve */}
+                  {/* Data-grounded sparkline: one visible bar per loaded delivery. */}
                   <div className="absolute inset-0 flex items-end px-4 pb-2">
-                    <div className="w-full h-20 flex items-end space-x-1">
+                    <div className="w-full h-20 flex items-end gap-px">
                       {balls.map((b, i) => (
-                        <div 
-                          key={i} 
+                        <div
+                          key={`${b.seq}-${i}`}
                           style={{ height: `${Math.min(100, Math.max(20, (b.runs * 15) + (b.isWicket ? 80 : 30)))}%` }}
-                          className={`flex-1 rounded-t ${b.isWicket ? 'bg-rose-500' : b.runs >= 4 ? 'bg-cyan-400' : 'bg-gray-600'}`}
+                          className={`min-w-[2px] flex-1 rounded-t ${b.isWicket ? 'bg-rose-500' : b.runs >= 4 ? 'bg-cyan-400' : 'bg-gray-600'}`}
                           title={`Ball ${b.seq}: ${b.runs} runs${b.isWicket ? ' (WICKET)' : ''}`}
                         />
                       ))}
                     </div>
                   </div>
                 </div>
-                <p className="text-xs text-gray-400">Momentum shifts rapidly when boundaries are struck or wickets fall. AI detects accelerating run phases.</p>
+                <p className="text-xs text-gray-400">Bars are derived from each loaded delivery: boundaries rise in cyan, wickets rise in rose, and lower-scoring balls remain gray. This is match history, not a win-probability forecast.</p>
               </div>
 
               <div className="bg-[#0B132B] p-5 rounded-xl border border-gray-800 space-y-3">
                 <h3 className="text-sm font-bold text-gray-200">Interactive What-If Scenario Sandbox</h3>
-                <p className="text-xs text-gray-400">Simulate hypothetical match outcomes by modifying over deliveries.</p>
+                <p className="text-xs text-gray-400">Explore transparent hypothetical outcomes for the next over. These projections are separate from the recorded delivery history above.</p>
                 <div className="grid grid-cols-3 gap-3 pt-2">
                   <div className="bg-[#1C2541] p-3 rounded-lg border border-gray-700 text-center">
                     <p className="text-xs text-gray-400">Scenario A</p>

@@ -39,7 +39,8 @@ function ballRowToEvent(ball: any) {
     wicketType: ball.wicket_type,
     batsman: ball.batsman,
     bowler: ball.bowler,
-    commentary: ball.commentary
+    commentary: ball.commentary,
+    serverTs: Date.now(),
   };
 }
 
